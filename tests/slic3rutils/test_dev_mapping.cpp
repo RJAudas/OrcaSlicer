@@ -314,3 +314,20 @@ TEST_CASE("Only the P3C rack is direct-connected", "[DevNozzleRack]")
     MachineObject unknown(nullptr, nullptr, "test", "unknown", "127.0.0.1");
     CHECK_FALSE(unknown.GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack());
 }
+
+TEST_CASE("The reported rack type overrides the model fallback", "[DevNozzleRack]")
+{
+    MachineObject unknown(nullptr, nullptr, "test", "unknown", "127.0.0.1");
+    auto rack = unknown.GetNozzleSystem()->GetNozzleRack();
+    rack->ParseRackInfo({{"info2", 3}}); // type A (bits 1-4 = 1), calibration bit set
+    CHECK(rack->IsDirectConnectedRack());
+    rack->ParseRackInfo({{"stat", 0}}); // a report without info2 keeps the last type
+    CHECK(rack->IsDirectConnectedRack());
+    rack->Reset();
+    CHECK_FALSE(rack->IsDirectConnectedRack());
+
+    MachineObject p3c(nullptr, nullptr, "test", "p3c", "127.0.0.1");
+    p3c.printer_type = "N11";
+    p3c.GetNozzleSystem()->GetNozzleRack()->ParseRackInfo({{"info2", 1}}); // type AB
+    CHECK_FALSE(p3c.GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack());
+}
