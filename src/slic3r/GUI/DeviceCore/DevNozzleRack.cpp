@@ -23,7 +23,7 @@ void DevNozzleRack::Reset()
 {
     m_position = RACK_POS_UNKNOWN;
     m_status = RACK_STATUS_UNKNOWN;
-    m_rack_type = -1;
+    m_rack_type = RACK_TYPE_NONE;
     m_rack_nozzles.clear();
 }
 
@@ -108,11 +108,6 @@ void DevNozzleRack::ParseRackInfo(const nlohmann::json& rack_info)
 
 void DevNozzleRack::ParseRackInfoV1_0(const nlohmann::json& rack_info)
 {
-    // As in Bambu Studio: bits 1-4 of "info2" hold the rack type.
-    const auto info2 = rack_info.find("info2");
-    if (info2 != rack_info.end() && info2->is_number_integer() && info2->get<int>() >= 0)
-        m_rack_type = DevUtil::get_flag_bits(info2->get<int>(), 1, 4);
-
     DevJsonValParser::ParseVal(rack_info, "stat", m_status, RACK_STATUS_UNKNOWN);
     if (m_status < RACK_STATUS_UNKNOWN || m_status >= RACK_STATUS_END)
     {
@@ -128,6 +123,12 @@ void DevNozzleRack::ParseRackInfoV1_0(const nlohmann::json& rack_info)
     }
 
     DevJsonValParser::ParseVal(rack_info, "info", m_cali_status);
+
+    // Orca: info2 carries the rack type in bits 1-4 (the H3C reports type A); a rack without it is the H2C's.
+    if (rack_info.contains("info2") && rack_info["info2"].is_number_integer())
+        m_rack_type = (RackType) DevUtil::get_flag_bits(rack_info["info2"].get<int>(), 1, 4);
+    else if (rack_info.contains("info"))
+        m_rack_type = RACK_TYPE_AB;
 }
 
 };
