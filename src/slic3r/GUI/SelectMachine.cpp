@@ -1927,10 +1927,17 @@ bool SelectMachineDialog::CheckErrorSyncNozzleMappingResultV0(MachineObject* obj
     }
 
     const auto& mapping_map = obj_->get_nozzle_mapping_result()->GetNozzleMappingMap();
+    // The printer decides which hotend serves each filament and handles hotend swaps itself, so only
+    // check that every filament got one. Its hotends' reported state is not a reliable gate: after a
+    // cancelled print the hotend stays on the toolhead and its rack slot reads empty.
     if (is_p3c && std::any_of(m_filaments.begin(), m_filaments.end(), [&](const FilamentInfo& filament) {
-            const auto mapping = mapping_map.find(filament.id);
-            return mapping == mapping_map.end() || !obj_->GetNozzleSystem()->GetNozzleByPosId(mapping->second).IsNormal();
+            return mapping_map.find(filament.id) == mapping_map.end();
         })) {
+        std::string fila_ids;
+        for (const FilamentInfo& filament : m_filaments)
+            fila_ids += std::to_string(filament.id) + " ";
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": nozzle mapping lacks a filament, mapping="
+                                 << obj_nozzle_mapping_ptr->GetNozzleMappingJson().dump() << " filaments=" << fila_ids;
         const auto& err_msg = wxString::Format(_L("Failed to receive nozzle auto-mapping table from printer { msg: %s }. Please refresh the printer information."), "incomplete table");
         show_status(PrintDialogStatus::PrintStatusRackNozzleMappingError, {err_msg});
         return false;
@@ -1950,6 +1957,8 @@ bool SelectMachineDialog::CheckErrorSyncNozzleMappingResultV0(MachineObject* obj
         return true;
     }
 
+    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": nozzle mapping empty, result=" << obj_nozzle_mapping_ptr->GetResultStr()
+                             << " mapping=" << obj_nozzle_mapping_ptr->GetNozzleMappingJson().dump();
     const wxString& err_msg = wxString::Format(_L("Failed to receive nozzle auto-mapping table from printer { msg: %s }. Please refresh the printer information."), "empty table");
     show_status(PrintDialogStatus::PrintStatusRackNozzleMappingError, {err_msg});
     return !is_p3c;
