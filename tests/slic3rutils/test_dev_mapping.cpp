@@ -26,6 +26,8 @@
 #include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/DeviceCore/DevMapping.h"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
+#include "slic3r/GUI/DeviceCore/DevNozzleSystem.h"
+#include "slic3r/GUI/DeviceCore/DevNozzleRack.h"
 
 #include <nlohmann/json.hpp>
 #include "slic3r/GUI/DeviceCore/DevFilaSwitch.h"
@@ -285,4 +287,47 @@ TEST_CASE("Switch-bound AMS with an invalid track is excluded from mapping", "[D
     REQUIRE_FALSE(obj_no_switch.GetFilaSwitch()->IsInstalled());
     DevFilaSystemParser::ParseV1_0(print_push, &obj_no_switch, obj_no_switch.GetFilaSystem().get(), false);
     REQUIRE(obj_no_switch.GetFilaSystem()->GetAmsList().count("0") == 0);
+}
+
+TEST_CASE("Tray colours decode with or without a leading hash", "[DevFilaSystem]")
+{
+    // The printer reports "RRGGBBAA"; the send dialog stores a picked slot's colour as "#RRGGBBAA".
+    const wxColour red(0xE0, 0x30, 0x20, 0xFF);
+    CHECK(DevAmsTray::decode_color("E03020FF") == red);
+    CHECK(DevAmsTray::decode_color("#E03020FF") == red);
+    CHECK(DevAmsTray::decode_color("#E03020") == wxColour(255, 255, 255, 255));
+    CHECK(DevAmsTray::decode_color("") == wxColour(255, 255, 255, 255));
+}
+
+TEST_CASE("Only the P3C rack is direct-connected", "[DevNozzleRack]")
+{
+    // On a direct-connected rack each AMS slot feeds its own hotend, so the send dialog hides the
+    // hotend picker and re-requests the nozzle mapping when a slot changes.
+    MachineObject p3c(nullptr, nullptr, "test", "p3c", "127.0.0.1");
+    p3c.printer_type = "N11";
+    CHECK(p3c.GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack());
+
+    MachineObject h2c(nullptr, nullptr, "test", "h2c", "127.0.0.1");
+    h2c.printer_type = "O1C2";
+    CHECK_FALSE(h2c.GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack());
+
+    MachineObject unknown(nullptr, nullptr, "test", "unknown", "127.0.0.1");
+    CHECK_FALSE(unknown.GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack());
+}
+
+TEST_CASE("The reported rack type overrides the model fallback", "[DevNozzleRack]")
+{
+    MachineObject unknown(nullptr, nullptr, "test", "unknown", "127.0.0.1");
+    auto rack = unknown.GetNozzleSystem()->GetNozzleRack();
+    rack->ParseRackInfo({{"info2", 3}}); // type A (bits 1-4 = 1), calibration bit set
+    CHECK(rack->IsDirectConnectedRack());
+    rack->ParseRackInfo({{"stat", 0}}); // a report without info2 keeps the last type
+    CHECK(rack->IsDirectConnectedRack());
+    rack->Reset();
+    CHECK_FALSE(rack->IsDirectConnectedRack());
+
+    MachineObject p3c(nullptr, nullptr, "test", "p3c", "127.0.0.1");
+    p3c.printer_type = "N11";
+    p3c.GetNozzleSystem()->GetNozzleRack()->ParseRackInfo({{"info2", 1}}); // type AB
+    CHECK_FALSE(p3c.GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack());
 }
