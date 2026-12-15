@@ -379,6 +379,49 @@ TEST_CASE("Line ends of the exported G-code mark every newline in the file", "[G
     CHECK(difference.first == result.lines_ends.end());
 }
 
+TEST_CASE("A towerless change flushes only when the incoming hotend held another filament", "[GCodeProcessor][MultiNozzle]")
+{
+    const auto [colors, hotends] = GENERATE(table<int, int>({{2, 1}, {2, 2}, {3, 2}}));
+    CAPTURE(colors, hotends);
+    DynamicPrintConfig config = Test::multifilament_config(colors, {
+        {"enable_prime_tower", 0},
+        {"extruder_max_nozzle_count", hotends == 2 ? "2" : "1"},
+        {"handle_hotend_as_extruder", true},
+        {"machine_start_gcode", "T[initial_no_support_extruder]\n"},
+        {"change_filament_gcode", "; test flush [current_nozzle_id] [current_filament_id] [next_nozzle_id] [next_filament_id] [flush_length]\nT[next_filament_id]\n"},
+    });
+    Print print;
+    print.is_BBL_printer() = true;
+    Model model;
+    std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides;
+    for (int i = 1; i <= colors; ++i)
+        overrides.push_back({{"extruder", i}});
+    Test::init_print(std::vector<TriangleMesh>(colors, Test::cube(5)), print, model, config, &overrides);
+    std::istringstream gcode(Test::gcode(print));
+    std::map<int, int> loaded;
+    int flushed = 0, skipped = 0;
+    for (std::string line; std::getline(gcode, line);) {
+        if (line.rfind("; test flush ", 0) != 0)
+            continue;
+        std::istringstream fields(line.substr(13));
+        int from, previous, to, next;
+        double flush;
+        REQUIRE(bool(fields >> from >> previous >> to >> next >> flush));
+        if (previous < 0)
+            continue;
+        loaded[from] = previous;
+        const bool needs_flush = loaded.count(to) && loaded.at(to) != next;
+        CHECK((flush > 0.) == needs_flush);
+        loaded[to] = next;
+        if (needs_flush)
+            ++flushed;
+        else
+            ++skipped;
+    }
+    CHECK((flushed > 0) == (colors > hotends));
+    CHECK((skipped > 0) == (hotends > 1));
+}
+
 TEST_CASE("Rack hotend heating and cooling stay outside filament changes", "[GCodeProcessor][MultiNozzle]")
 {
     const auto [rack_hotends, pva] = GENERATE(table<bool, bool>({{false, false}, {true, false}, {true, true}}));

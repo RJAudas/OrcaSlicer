@@ -22,6 +22,7 @@
 #include "GCode/WipeTower.hpp"
 #include "GCode/SeamPlacer.hpp"
 #include "GCode/GCodeProcessor.hpp"
+#include "MultiNozzleUtils.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "libslic3r/ObjectID.hpp"
 #include "GCode/ExtrusionProcessor.hpp"
@@ -941,6 +942,9 @@ protected:
 
     // Processor
     GCodeProcessor m_processor;
+    // The output processor runs concurrently, several layers behind generation.
+    // Remember the filament in each parked hotend on the generator side.
+    MultiNozzleUtils::NozzleStatusRecorder m_parked_hotends;
     // Command-space endpoint after startup G-code. The processor sees direct
     // file writes synchronously, while the generator has not established its
     // first model-space point yet.

@@ -3425,6 +3425,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     PROFILE_FUNC();
 
     m_print = &print;
+    m_parked_hotends = {};
     m_timelapse_pos_picker.init(&print,m_writer.get_xy_offset().cast<coord_t>());
     {
         // Runs the costly per-layer snapshot picker only for a template that names its results.
@@ -11416,6 +11417,7 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
 
     Vec3d nozzle_pos = m_writer.get_position();
     float old_retract_length, old_retract_length_toolchange, wipe_volume;
+    const auto group_result = m_print->get_layered_nozzle_group_result();
     int old_filament_temp, old_filament_e_feedrate;
 
     float filament_area = float((M_PI / 4.f) * pow(m_config.filament_diameter.get_at(new_filament_id), 2));
@@ -11442,7 +11444,21 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
 
         //During the filament change, the extruder will extrude an extra length of grab_length for the corresponding detection, so the purge can reduce this length.
         float grab_purge_volume = m_config.grab_length.get_at(new_extruder_id) * 2.4;
-        if (old_extruder_id != new_extruder_id) {
+        const bool rack = m_config.handle_hotend_as_extruder.value && group_result && old_extruder_id == new_extruder_id;
+        const int outgoing = rack ? group_result->get_nozzle_id(old_filament_id, m_layer_index) : -1;
+        const int incoming = rack ? group_result->get_nozzle_id(new_filament_id, m_layer_index) : -1;
+        if (outgoing >= 0 && incoming >= 0 && outgoing != incoming) {
+            // Without a tower the rack still swaps hotends. As in Studio, only
+            // the filament left in the incoming hotend contributes to its flush.
+            m_parked_hotends.set_nozzle_status(outgoing, old_filament_id);
+            const int previous = m_parked_hotends.get_filament_in_nozzle(incoming);
+            wipe_volume = 0.f;
+            if (previous >= 0 && previous != static_cast<int>(new_filament_id)) {
+                const size_t idx = size_t(previous) * number_of_extruders + new_filament_id;
+                if (idx < flush_matrix.size())
+                    wipe_volume = flush_matrix[idx] * m_config.flush_multiplier.get_at(new_extruder_id);
+            }
+        } else if (old_extruder_id != new_extruder_id) {
             //calc flush volume between the same extruder id
             int old_filament_id_in_new_extruder = m_writer.filament(new_extruder_id) != nullptr ? m_writer.filament(new_extruder_id)->id() : -1;
             if (old_filament_id_in_new_extruder == -1)
@@ -11479,7 +11495,6 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
     float outer_wall_volumetric_speed = get_outer_wall_volumetric_speed(m_config, *m_print, new_filament_id, (int)new_fi, get_extruder_id(new_filament_id));
     float         wipe_avoid_pos_x            = 110.f;
     // Logical nozzle grouping (null on paths that don't populate it) + null-safe nozzle ids.
-    auto group_result   = m_print->get_layered_nozzle_group_result();
     int  old_nozzle_id  = nozzle_id_for_gcode_placeholder(group_result, old_filament_id, old_extruder_id, m_layer_index);
     int  next_nozzle_id = nozzle_id_for_gcode_placeholder(group_result, (int) new_filament_id, new_extruder_id, m_layer_index);
     DynamicConfig dyn_config;
@@ -11594,7 +11609,7 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
     dyn_config.set_key_value("flush_length", new ConfigOptionFloat(wipe_length));
 
     int flush_count = std::min(g_max_flush_count, (int)std::round(wipe_volume / g_purge_volume_one_time));
-    float flush_unit = wipe_length / flush_count;
+    float flush_unit = flush_count > 0 ? wipe_length / flush_count : 0.f;
     int flush_idx = 0;
     for (; flush_idx < flush_count; flush_idx++) {
         char key_value[64] = { 0 };
