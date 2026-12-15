@@ -2161,6 +2161,30 @@ TEST_CASE("A lifted nozzle reaches its target height only after the travel back 
     CHECK(count_descending_travels(Test::gcode(print)) == 0);
 }
 
+TEST_CASE("Bambu rack spiral lifts use one arc independently of path fitting", "[GCodeWriter][MultiNozzle]")
+{
+    const bool rack = GENERATE(false, true);
+    const bool bbl = GENERATE(false, true);
+    CAPTURE(rack, bbl);
+    PrintConfig config;
+    config.enable_arc_fitting.value = ArcFittingMode::Disabled;
+    config.handle_hotend_as_extruder.value = rack;
+    config.z_hop.values = {0.4};
+    config.retract_lift_below.values = {0.};
+    config.filament_map.values = {1};
+    GCodeWriter writer;
+    writer.apply_print_config(config);
+    writer.set_is_bbl_machine(bbl);
+    writer.set_extruders({0});
+    writer.set_extruder(0);
+    writer.travel_to_xyz(Vec3d(50., 50., 1.));
+    writer.set_current_position_clear(true);
+    const std::string lift = writer.eager_lift(LiftType::SpiralLift);
+    REQUIRE_FALSE(lift.empty());
+    CHECK((lift.find("G3 ") != std::string::npos) == (rack && bbl));
+    CHECK_THAT(writer.get_position().z(), Catch::Matchers::WithinAbs(1.4, 1e-6));
+}
+
 TEST_CASE("A lifted nozzle keeps its height over a detour around a concave part", "[GCodeWriter]") {
     // A Bambu Lab printer lifts at each layer change, and avoiding crossing walls detours the travel
     // to the next layer's start around the notch of the L.

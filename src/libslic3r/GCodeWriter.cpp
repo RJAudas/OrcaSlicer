@@ -1222,7 +1222,10 @@ std::string GCodeWriter::_spiral_travel_to_z(double z, const Vec2d &ij_offset, c
                                  : this->config.travel_speed.get_at(m_cached_extruder_idx);
     }
 
-    if (this->config.enable_arc_fitting.value == ArcFittingMode::Disabled) { // Orca: if arc fitting is disabled, approximate the arc with small linear segments
+    // Studio emits the P3C's full-circle Z lift as one native arc. This travel
+    // needs no path fitting and already passed the remap and bed bounds checks.
+    const bool native_rack_lift = is_bbl_printers() && config.handle_hotend_as_extruder.value;
+    if (config.enable_arc_fitting.value == ArcFittingMode::Disabled && !native_rack_lift) {
         const double z_start = m_pos(2); // starting Z height
 
         const double px = m_pos(0) - m_x_offset;        // take plate offset into consideration
@@ -1266,7 +1269,7 @@ std::string GCodeWriter::_spiral_travel_to_z(double z, const Vec2d &ij_offset, c
         }
 
         emit_point(Vec3d(px, py, z));                   // final point to ensure exactness
-    } else { // Orca: if arc fitting is enabled emit a G2/G3 command for the spiral lift
+    } else {
         output = std::string("G17") + (full_gcode_comment ? " ; XY plane for arc\n" : "\n");
 
         GCodeG2G3Formatter w(true, config.high_precision_gcode.value);
