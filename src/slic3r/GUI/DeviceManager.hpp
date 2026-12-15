@@ -129,7 +129,7 @@ private:
     DevLamp*          m_lamp;
     std::shared_ptr<DevExtensionTool> m_extension_tool;
     DevExtderSystem*  m_extder_system;
-    DevNozzleSystem*  m_nozzle_system;
+    DevNozzleSystem*  m_nozzle_system{nullptr};
     std::shared_ptr<DevFilaSystem> m_fila_system;
     DevFilaSwitch*    m_fila_switch;
     DevFan*           m_fan;

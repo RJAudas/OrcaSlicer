@@ -2644,6 +2644,8 @@ void MachineObject::reset()
     m_plate_index = -1;
     device_cert_installed = false;
     clear_auto_nozzle_mapping();// reset nozzle mapping
+    if (m_nozzle_system)
+        m_nozzle_system->ResetRackState();
 
     // reset print_json
     json empty_j;

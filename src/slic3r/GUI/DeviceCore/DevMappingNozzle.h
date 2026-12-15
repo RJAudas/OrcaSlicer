@@ -22,6 +22,7 @@ class Plater;
 struct FilamentInfo; // Orca: libslic3r/ProjectTask.hpp — forward-decl for CtrlGetAutoNozzleMappingV0 signature
 
 class MachineObject;
+struct GCodeProcessorResult;
 class DevNozzleMappingCtrl
 {
     friend class MachineObject;
@@ -76,6 +77,8 @@ public:
 
 public:
     void ParseAutoNozzleMapping(const nlohmann::json& print_jj);
+    nlohmann::json PrepareAutoNozzleMappingV0(const GCodeProcessorResult& gcode_result, const std::vector<FilamentInfo>& ams_mapping,
+                                              int flow_cali_opt, int pa_value);
     int CtrlGetAutoNozzleMappingV0(Slic3r::GUI::Plater* plater, const std::vector<FilamentInfo>& ams_mapping, int flow_cali_opt, int pa_value);
     int CtrlGetAutoNozzleMappingV1(Slic3r::GUI::Plater* plater);
 

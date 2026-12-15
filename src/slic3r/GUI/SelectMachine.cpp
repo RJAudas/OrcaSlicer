@@ -1766,6 +1766,7 @@ void SelectMachineDialog::invalidate_rack_nozzle_mapping(MachineObject* obj_)
     if (!obj_ || !(obj_->GetNozzleSystem() && obj_->GetNozzleSystem()->GetNozzleRack()->IsSupported())) return;
     if (use_dynamic_nozzle_map()) return;
     clear_nozzle_mapping();
+    Enable_Send_Button(false);
     s_nozzle_mapping_last_request_time = 0;
 }
 
@@ -1853,10 +1854,10 @@ bool SelectMachineDialog::CheckErrorSyncNozzleMappingResultV0(MachineObject* obj
     if (use_dynamic_nozzle_map())
         return true; // handled by the V1 path
 
-    const bool is_p3c = obj_->GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack();
+    const bool direct_rack = obj_->GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack();
     auto nozzle_group_res = DevUtilBackend::GetNozzleGroupResult(m_plater);
     // P3C puts all rack groups on its sole logical extruder, index 0.
-    if (!is_p3c && nozzle_group_res && nozzle_group_res->get_used_nozzles_in_extruder(LOGIC_R_EXTRUDER_ID).empty())
+    if (!direct_rack && nozzle_group_res && nozzle_group_res->get_used_nozzles_in_extruder(LOGIC_R_EXTRUDER_ID).empty())
         return true; // no right-extruder nozzles used in slicing -> nothing to map
 
     const auto& obj_nozzle_mapping_ptr = obj_->get_nozzle_mapping_result();
@@ -1895,19 +1896,12 @@ bool SelectMachineDialog::CheckErrorSyncNozzleMappingResultV0(MachineObject* obj
     }
 
     const auto& mapping_map = obj_->get_nozzle_mapping_result()->GetNozzleMappingMap();
-    // The printer decides which hotend serves each filament and handles hotend swaps itself, so only
-    // check that every filament got one. Its hotends' reported state is not a reliable gate: after a
-    // cancelled print the hotend stays on the toolhead and its rack slot reads empty.
-    if (is_p3c && std::any_of(m_filaments.begin(), m_filaments.end(), [&](const FilamentInfo& filament) {
-            return mapping_map.find(filament.id) == mapping_map.end();
+    if (direct_rack && std::any_of(m_filaments.begin(), m_filaments.end(), [&](const FilamentInfo& filament) {
+            const auto mapping = mapping_map.find(filament.id);
+            return mapping == mapping_map.end() || !obj_->GetNozzleSystem()->HasMappedHotend(mapping->second);
         })) {
-        std::string fila_ids;
-        for (const FilamentInfo& filament : m_filaments)
-            fila_ids += std::to_string(filament.id) + " ";
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": nozzle mapping lacks a filament, mapping="
-                                 << obj_nozzle_mapping_ptr->GetNozzleMappingJson().dump() << " filaments=" << fila_ids;
-        const auto& err_msg = wxString::Format(_L("Failed to receive nozzle auto-mapping table from printer { msg: %s }. Please refresh the printer information."), "incomplete table");
-        show_status(PrintDialogStatus::PrintStatusRackNozzleMappingError, {err_msg});
+        show_status(PrintDialogStatus::PrintStatusRackNozzleMappingError,
+                    {_L("A filament has no matching hotend. Check the rack and refresh the printer information.")});
         return false;
     }
     if (!mapping_map.empty()) {
@@ -1925,11 +1919,9 @@ bool SelectMachineDialog::CheckErrorSyncNozzleMappingResultV0(MachineObject* obj
         return true;
     }
 
-    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": nozzle mapping empty, result=" << obj_nozzle_mapping_ptr->GetResultStr()
-                             << " mapping=" << obj_nozzle_mapping_ptr->GetNozzleMappingJson().dump();
     const wxString& err_msg = wxString::Format(_L("Failed to receive nozzle auto-mapping table from printer { msg: %s }. Please refresh the printer information."), "empty table");
     show_status(PrintDialogStatus::PrintStatusRackNozzleMappingError, {err_msg});
-    return !is_p3c;
+    return !direct_rack;
 }
 
 bool SelectMachineDialog::is_ams_drying(MachineObject* obj)
@@ -4586,29 +4578,17 @@ bool SelectMachineDialog::CheckErrorRackStatus(MachineObject* obj_)
     // Block printing while the tool rack is in an auto tool-change / moving state. UNKNOWN (-1) is
     // skipped so a printer that has not reported its rack status yet is not blocked forever.
     if (rack->GetStatus() > DevNozzleRack::RACK_STATUS_IDLE) {
-        show_status(PrintDialogStatus::PrintStatusRackMoving, { _L("PrintToolRack moving, please wait.") });
+        show_status(PrintDialogStatus::PrintStatusRackMoving, { _L("Wait for the hotend rack to stop moving.") });
         return false;
     }
 
-    // The tool checks below only apply to a rack wired straight to an AMS 3H (H3C); the H2C's
-    // AB rack is covered by CheckErrorExtruderNozzleWithSlicing.
+    // The H2C's AB rack is covered by CheckErrorExtruderNozzleWithSlicing.
     if (!rack->IsDirectConnectedRack()) {
         return true;
     }
 
-    // Block printing when neither the toolhead nor any rack position holds a hotend (a rack of
-    // only cutter / pen tools would otherwise fail later with a confusing message).
-    auto has_hotend = [](const std::map<int, DevNozzle>& nozzles) {
-        for (const auto& item : nozzles) {
-            if (item.second.IsExist() && item.second.IsHotend()) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    if (!has_hotend(nozzle_sys->GetExtNozzles()) && !has_hotend(nozzle_sys->GetRackNozzles())) {
-        show_status(PrintDialogStatus::PrintStatusNoAvailableHotend, { _L("No PrintTool available. Please install a compatible tool and try again.") });
+    if (!nozzle_sys->HasAvailableHotend()) {
+        show_status(PrintDialogStatus::PrintStatusNoAvailableHotend, { _L("No hotend is available. Install a compatible hotend and try again.") });
         return false;
     }
 
@@ -4629,13 +4609,13 @@ bool SelectMachineDialog::CheckErrorRackStatus(MachineObject* obj_)
     }
 
     if (hotend_lost) {
-        show_status(PrintDialogStatus::PrintStatusHotendLost, { _L("PrintTool detached. Please install before printing.") });
+        show_status(PrintDialogStatus::PrintStatusHotendLost, { _L("A hotend is detached. Reinstall it before printing.") });
     }
     if (cutter_lost) {
-        show_status(PrintDialogStatus::PrintStatusCutterLost, { _L("CutTool detached. Please install before printing.") });
+        show_status(PrintDialogStatus::PrintStatusCutterLost, { _L("A cutter is detached. Reinstall it before printing.") });
     }
     if (pen_lost) {
-        show_status(PrintDialogStatus::PrintStatusPenLost, { _L("DrawTool detached. Please install before printing.") });
+        show_status(PrintDialogStatus::PrintStatusPenLost, { _L("A pen is detached. Reinstall it before printing.") });
     }
     if (hotend_lost || cutter_lost || pen_lost) {
         return false;
@@ -4645,7 +4625,7 @@ bool SelectMachineDialog::CheckErrorRackStatus(MachineObject* obj_)
     // (holder.info2 bits 5..; only when all positions are uncalibrated).
     if (!rack->HasHotendSlotDockingCalibrated()) {
         show_status(PrintDialogStatus::PrintStatusNoneHotendDockingCali,
-                    { _L("None of the current tools have completed Docking Calibration. Please calibrate and try again.") });
+                    { _L("No rack slot has completed docking calibration. Calibrate the rack and try again.") });
         return false;
     }
 

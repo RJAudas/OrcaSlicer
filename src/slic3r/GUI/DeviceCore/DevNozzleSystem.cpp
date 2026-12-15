@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <optional>
 #include <cmath>
+#include <algorithm>
 
 using json = nlohmann::json;
 
@@ -418,6 +419,42 @@ void DevNozzleSystem::ClearFirmwareInfoWTM()
     m_nozzle_rack->ClearNozzleFirmwareInfo();
 }
 
+void DevNozzleSystem::ResetRackState()
+{
+    m_nozzle_rack->Reset();
+    m_ext_nozzles.clear();
+    m_replace_nozzle_src.reset();
+    m_replace_nozzle_tar.reset();
+    m_reading_idx = m_reading_count = m_state_0_4 = 0;
+}
+
+bool DevNozzleSystem::HasAvailableHotend() const
+{
+    const auto hotend = [](const auto& entry) { return entry.second.IsExist() && entry.second.IsHotend(); };
+    const auto& rack = GetRackNozzles();
+    return std::any_of(m_ext_nozzles.begin(), m_ext_nozzles.end(), hotend) || std::any_of(rack.begin(), rack.end(), hotend);
+}
+
+bool DevNozzleSystem::HasMappedHotend(int pos_id) const
+{
+    if (pos_id < 0 || pos_id >= 0x10 + m_nozzle_rack->GetRackSlotCount())
+        return false;
+    const auto usable = [](const DevNozzle& nozzle) {
+        return nozzle.IsExist() && nozzle.IsHotend() && nozzle.IsNormal();
+    };
+    const auto nozzle = GetNozzleByPosId(pos_id);
+    if (nozzle.IsExist() || pos_id < 0x10)
+        return usable(nozzle);
+
+    // A cancelled job can leave a hotend mounted. Its home position still
+    // appears in the mapping, even though the rack reports that slot empty.
+    for (const auto& [id, mounted] : m_ext_nozzles) {
+        if (mounted.GetAddrId() == pos_id - 0x10 && usable(mounted))
+            return true;
+    }
+    return false;
+}
+
 void DevNozzleSystem::ClearNozzles()
 {
     m_ext_nozzles.clear();
@@ -549,7 +586,7 @@ void DevNozzleSystemParser::ParseV2_0(const json& device_json, DevNozzleSystem* 
         const json& nozzle_json = device_json["nozzle"];
         // Orca: per-position presence (bit = raw nozzle id) and holder-connected (bit = addr_id) flags
         std::optional<int> nozzle_exist_bits;
-        if (nozzle_json.contains("exist"))
+        if (nozzle_json.contains("exist") && nozzle_json["exist"].is_number_integer())
         {
             system->m_extder_exist = DevUtil::get_flag_bits(nozzle_json["exist"].get<int>(), 0, 16);
             nozzle_exist_bits = nozzle_json["exist"].get<int>();
@@ -589,50 +626,64 @@ void DevNozzleSystemParser::ParseV2_0(const json& device_json, DevNozzleSystem* 
             system->m_replace_nozzle_tar = std::make_optional(nozzle_json["tar_id"].get<int>());
         }
 
-        system->ClearNozzles();
-        for (auto it = nozzle_json["info"].begin(); it != nozzle_json["info"].end(); it++)
-        {
-            DevNozzle nozzle_obj;
-            nozzle_obj.SetRack(system->GetNozzleRack());
+        const auto info = nozzle_json.find("info");
+        if (info != nozzle_json.end() && info->is_array()) {
+            system->ClearNozzles();
+            for (const auto& njon : *info)
+            {
+                DevNozzle nozzle_obj;
+                nozzle_obj.SetRack(system->GetNozzleRack());
 
-            const auto& njon = it.value();
-            nozzle_obj.m_nozzle_id = DevUtil::get_hex_bits(njon["id"].get<int>(), 0);
-            nozzle_obj.m_diameter = njon["diameter"].get<float>();
-            s_parse_nozzle_type(njon["type"].get<std::string>(), nozzle_obj);
-            nozzle_obj.m_tool_kind = s_parse_tool_kind(njon["type"].get<std::string>());
-            if (njon.contains("stat"))/*maybe not contains*/
-            {
-                nozzle_obj.SetStatus(njon["stat"].get<int>());
-            }
+                if (!njon.contains("id") || !njon["id"].is_number_integer() ||
+                    !njon.contains("diameter") || !njon["diameter"].is_number() ||
+                    !njon.contains("type") || !njon["type"].is_string())
+                    continue;
+                const int raw_id = njon["id"].get<int>();
+                if (raw_id < 0 || raw_id >= 32)
+                    continue;
+                nozzle_obj.m_nozzle_id = DevUtil::get_hex_bits(raw_id, 0);
+                nozzle_obj.m_diameter = njon["diameter"].get<float>();
+                s_parse_nozzle_type(njon["type"].get<std::string>(), nozzle_obj);
+                nozzle_obj.m_tool_kind = s_parse_tool_kind(njon["type"].get<std::string>());
+                if (njon.contains("stat"))/*maybe not contains*/
+                {
+                    nozzle_obj.SetStatus(njon["stat"].get<int>());
+                }
 
-            DevJsonValParser::ParseVal(njon, "fila_id", nozzle_obj.m_fila_id);
-            DevJsonValParser::ParseVal(njon, "addr_id", nozzle_obj.m_addr_id, -1);
-            DevJsonValParser::ParseVal(njon, "wear", nozzle_obj.m_wear);
-            if (nozzle_exist_bits.has_value())
-            {
-                nozzle_obj.m_is_exist = DevUtil::get_flag_bits(nozzle_exist_bits.value(), njon["id"].get<int>()) == 1;
-            }
-            if (hc_bits.has_value() && nozzle_obj.m_addr_id >= 0)
-            {
-                nozzle_obj.m_hc_state = DevUtil::get_flag_bits(hc_bits.value(), nozzle_obj.m_addr_id) == 1;
-            }
-            if (njon.contains("p_t"))/*maybe not contains*/
-            {
-                nozzle_obj.m_nozzle_print_time = njon["p_t"].get<int>();
-            }
-            if (njon.contains("color_m"))/*maybe not contains*/
-            {
-                nozzle_obj.m_filament_clr = njon["color_m"].get<std::string>();
-            }
+                DevJsonValParser::ParseVal(njon, "fila_id", nozzle_obj.m_fila_id);
+                DevJsonValParser::ParseVal(njon, "addr_id", nozzle_obj.m_addr_id, -1);
+                DevJsonValParser::ParseVal(njon, "wear", nozzle_obj.m_wear);
+                if (njon.contains("p_t"))/*maybe not contains*/
+                {
+                    nozzle_obj.m_nozzle_print_time = njon["p_t"].get<int>();
+                }
+                if (njon.contains("color_m"))/*maybe not contains*/
+                {
+                    nozzle_obj.m_filament_clr = njon["color_m"].get<std::string>();
+                }
 
-            if (DevUtil::get_hex_bits(njon["id"].get<int>(), 1) == 1)
-            {
-                system->m_nozzle_rack->AddRackNozzle(nozzle_obj);
+                if (DevUtil::get_hex_bits(raw_id, 1) == 1)
+                {
+                    system->m_nozzle_rack->AddRackNozzle(nozzle_obj);
+                }
+                else
+                {
+                    system->m_ext_nozzles[nozzle_obj.m_nozzle_id] = nozzle_obj;
+                }
             }
-            else
-            {
-                system->m_ext_nozzles[nozzle_obj.m_nozzle_id] = nozzle_obj;
-            }
+        }
+        // Status deltas can update presence without repeating the inventory.
+        if (nozzle_exist_bits || hc_bits) {
+            auto update_flags = [&](DevNozzle& nozzle, int raw_id) {
+                if (nozzle_exist_bits)
+                    nozzle.m_is_exist = DevUtil::get_flag_bits(*nozzle_exist_bits, raw_id) == 1;
+                if (hc_bits && nozzle.m_addr_id >= 0 && nozzle.m_addr_id < 16)
+                    nozzle.m_hc_state = DevUtil::get_flag_bits(*hc_bits, nozzle.m_addr_id) == 1;
+            };
+            for (auto& [id, nozzle] : system->m_ext_nozzles)
+                update_flags(nozzle, id);
+            for (auto& [id, nozzle] : system->m_nozzle_rack->m_rack_nozzles)
+                update_flags(nozzle, 0x10 + id);
         }
     }
 

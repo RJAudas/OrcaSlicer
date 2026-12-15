@@ -14,6 +14,7 @@
 #endif
 
 #include <catch2/catch_test_macros.hpp>
+#include <wx/colour.h>
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include "libslic3r/ProjectTask.hpp"
 #include <vector>
@@ -28,10 +29,19 @@
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevNozzleSystem.h"
 #include "slic3r/GUI/DeviceCore/DevNozzleRack.h"
+#include "slic3r/GUI/DeviceCore/DevMappingNozzle.h"
 
 #include <nlohmann/json.hpp>
 #include "slic3r/GUI/DeviceCore/DevFilaSwitch.h"
 #include "slic3r/GUI/DeviceCore/DevUtil.h"
+#include "slic3r/GUI/DeviceCore/DevConfig.h"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/MultiNozzleUtils.hpp"
+#include "libslic3r/PrintConfig.hpp"
+#include <boost/filesystem/path.hpp>
+#include <fstream>
+#include <memory>
+#include <string>
 
 using json = nlohmann::json;
 using namespace Slic3r;
@@ -330,4 +340,158 @@ TEST_CASE("The reported rack type overrides the model fallback", "[DevNozzleRack
     p3c.printer_type = "N11";
     p3c.GetNozzleSystem()->GetNozzleRack()->ParseRackInfo({{"info2", 1}}); // type AB
     CHECK_FALSE(p3c.GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack());
+}
+
+TEST_CASE("Rack reports keep the last explicit type and docking state until reconnect", "[DevNozzleRack]")
+{
+    MachineObject obj(nullptr, nullptr, "test", "rack", "127.0.0.1");
+    auto* system = obj.GetNozzleSystem();
+    const auto rack = system->GetNozzleRack();
+    rack->ParseRackInfo({{"stat", 11}, {"info2", 5 | (1 << 11)}});
+    CHECK(rack->GetRackSlotCount() == 7);
+    CHECK(rack->IsHotendDockingCalibrated(6));
+    CHECK_FALSE(rack->IsHotendDockingCalibrated(7));
+    CHECK_FALSE(rack->IsHotendDockingCalibrated(-1));
+    rack->ParseRackInfo({{"info", 0}});
+    CHECK(rack->IsDirectConnectedRack());
+    CHECK(rack->GetStatus() > DevNozzleRack::RACK_STATUS_IDLE);
+    CHECK(rack->HasHotendSlotDockingCalibrated());
+    rack->ParseRackInfo({{"stat", 0}, {"info2", 5 | (1 << 12)}});
+    CHECK_FALSE(rack->HasHotendSlotDockingCalibrated());
+    CHECK(rack->GetStatus() == DevNozzleRack::RACK_STATUS_IDLE);
+    rack->ParseRackInfo({{"info2", 2 | (1 << 13)}});
+    CHECK(rack->GetRackSlotCount() == 9);
+    CHECK(rack->HasHotendSlotDockingCalibrated());
+    obj.reset();
+    CHECK_FALSE(rack->IsDirectConnectedRack());
+    CHECK_FALSE(rack->HasHotendSlotDockingCalibrated());
+    CHECK(rack->GetStatus() == DevNozzleRack::RACK_STATUS_UNKNOWN);
+}
+
+TEST_CASE("A mounted hotend covers only its own empty rack position after cancellation", "[DevNozzleRack]")
+{
+    MachineObject obj(nullptr, nullptr, "test", "p3c", "127.0.0.1");
+    obj.printer_type = "N11";
+    auto* system = obj.GetNozzleSystem();
+    system->SetSupportNozzleRack(true);
+    const nlohmann::json mounted{{"id", 0}, {"addr_id", 2}, {"diameter", 0.4}, {"type", "HS01"}};
+    const nlohmann::json parked{{"id", 22}, {"addr_id", 6}, {"diameter", 0.4}, {"type", "HS01"}};
+    nlohmann::json report{{"holder", {{"stat", 0}, {"info2", 4 | (127 << 5)}}},
+                          {"nozzle", {{"exist", 1 | (1 << 22)}, {"hc", 64}, {"info", {mounted, parked}}}}};
+    DevNozzleSystemParser::ParseV2_0(report, system);
+    REQUIRE(system->HasAvailableHotend());
+    CHECK_FALSE(system->GetNozzleByPosId(18).IsNormal());
+    CHECK(system->HasMappedHotend(18));
+    CHECK(system->HasMappedHotend(22));
+    CHECK_FALSE(system->HasMappedHotend(17));
+    CHECK_FALSE(system->HasMappedHotend(23));
+    CHECK_FALSE(system->HasMappedHotend(-1));
+    CHECK_FALSE(system->HasMappedHotend(255));
+
+    SECTION("a tool still connected to an empty holder is detached") {
+        report["nozzle"]["exist"] = 1;
+        DevNozzleSystemParser::ParseV2_0(report, system);
+        CHECK(system->GetRackNozzle(6).IsToolLostInHolder());
+        CHECK_FALSE(system->HasMappedHotend(22));
+    }
+    SECTION("neither a pen nor a missing tool can print") {
+        report["nozzle"]["exist"] = 1;
+        report["nozzle"]["hc"] = 0;
+        report["nozzle"]["info"][0]["type"] = "CE01";
+        DevNozzleSystemParser::ParseV2_0(report, system);
+        CHECK_FALSE(system->GetRackNozzle(6).IsToolLostInHolder());
+        CHECK_FALSE(system->HasAvailableHotend());
+        CHECK_FALSE(system->HasMappedHotend(18));
+    }
+    SECTION("presence and connection changes can arrive without the tool inventory") {
+        DevNozzleSystemParser::ParseV2_0({{"nozzle", {{"exist", 0}}}}, system);
+        CHECK_FALSE(system->HasMappedHotend(18));
+        CHECK_FALSE(system->HasMappedHotend(22));
+        CHECK(system->GetRackNozzle(6).IsToolLostInHolder());
+        DevNozzleSystemParser::ParseV2_0({{"nozzle", {{"hc", 0}}}}, system);
+        CHECK_FALSE(system->GetRackNozzle(6).IsToolLostInHolder());
+        DevNozzleSystemParser::ParseV2_0({{"nozzle", {{"exist", 1}}}}, system);
+        CHECK(system->HasMappedHotend(18));
+        CHECK_FALSE(system->HasMappedHotend(22));
+    }
+    SECTION("a partial status preserves the mounted tool until reset") {
+        DevNozzleSystemParser::ParseV2_0({{"nozzle", {{"state", 0}}}}, system);
+        CHECK(system->HasMappedHotend(18));
+        obj.reset();
+        CHECK_FALSE(system->HasMappedHotend(18));
+        CHECK_FALSE(system->HasAvailableHotend());
+    }
+}
+
+TEST_CASE("The P3C device definition permits printing without removable storage", "[DevNozzleRack]")
+{
+    const auto path = boost::filesystem::path(PROFILES_DIR).parent_path() / "printers" / "N11.json";
+    std::ifstream file(path.string());
+    REQUIRE(file.good());
+    const auto device = json::parse(file).at("00.00.00.00");
+    DevConfig config(nullptr);
+    config.ParseConfig(device.at("print"));
+    CHECK(config.SupportPrintWithoutSD());
+    config.ParseConfig({{"support_print_without_sd", false}});
+    CHECK_FALSE(config.SupportPrintWithoutSD());
+}
+
+TEST_CASE("An AMS 3P reassignment uses the latest slot and matching rack reply", "[DevMapping]")
+{
+    MachineObject obj(nullptr, nullptr, "test", "p3c", "127.0.0.1");
+    obj.printer_type = "N11";
+    DevNozzleMappingCtrl controller(&obj);
+    GCodeProcessorResult result;
+    const std::vector<MultiNozzleUtils::NozzleInfo> nozzles{{"0.4", nvtStandard, 0, 0}, {"0.4", nvtStandard, 0, 1}};
+    auto group = MultiNozzleUtils::LayeredNozzleGroupResult::create(std::vector<int>{0, 1}, nozzles, {0, 1});
+    REQUIRE(group.has_value());
+    result.nozzle_group_result = std::make_shared<MultiNozzleUtils::LayeredNozzleGroupResult>(*group);
+    result.filament_change_sequence = {1, 0, 1};
+    std::vector<FilamentInfo> filaments(2);
+    filaments[0].id = 1;
+    filaments[1].id = 0;
+    filaments[0].ams_id = filaments[1].ams_id = "33";
+    filaments[0].slot_id = "0";
+    const auto prepare = [&] { return controller.PrepareAutoNozzleMappingV0(result, filaments, 1, 0); };
+    json previous;
+    for (int slot = 0; slot < 7; ++slot) {
+        filaments[1].slot_id = std::to_string(slot);
+        const auto request = prepare().at("print");
+        REQUIRE(request.at("ams_mapping").size() == 33);
+        CHECK(request["ams_mapping"][1] == ((33 << 8) | slot));
+        CHECK(request["ams_mapping"][2] == (33 << 8));
+        CHECK(request["ams_mapping"][3] == 0xFFFF);
+        CHECK(request["filament_seq"] == json::array({-1, 1, 0}));
+        CHECK(request["fila_info"][0]["direction"] == 2);
+        if (!previous.empty())
+            controller.ParseAutoNozzleMapping(previous);
+        REQUIRE_FALSE(controller.HasResult());
+        previous = {{"command", "get_auto_nozzle_mapping"}, {"sequence_id", request.at("sequence_id")},
+                    {"result", "success"}, {"mapping", {16 + slot, 16}}};
+    }
+    controller.ParseAutoNozzleMapping(previous);
+    CHECK(controller.GetMappedNozzlePosStrByFilaId(0) == "R7");
+    CHECK(controller.GetMappedNozzlePosStrByFilaId(1) == "R1");
+    CHECK(controller.GetNozzleMappingJson() == json::array({22, 16}));
+    const auto request = prepare().at("print");
+    REQUIRE_FALSE(controller.HasResult());
+    previous["sequence_id"] = request.at("sequence_id");
+    previous["mapping"] = {16, "bad"};
+    controller.ParseAutoNozzleMapping(previous);
+    CHECK(controller.GetNozzleMappingMap().empty());
+    filaments[0].id = 32;
+    CHECK(prepare().empty());
+}
+
+TEST_CASE("A cleared nozzle mapping ignores late replies", "[DevMapping]")
+{
+    DevNozzleMappingCtrl controller(nullptr);
+    controller.Clear();
+    for (const auto* sequence : {"42", ""}) {
+        controller.ParseAutoNozzleMapping({{"command", "get_auto_nozzle_mapping"}, {"sequence_id", sequence},
+                                           {"result", "success"}, {"mapping", {18, 22}}});
+        CHECK_FALSE(controller.HasResult());
+        CHECK(controller.GetNozzleMappingMap().empty());
+        CHECK(controller.GetNozzleMappingJson().empty());
+    }
 }

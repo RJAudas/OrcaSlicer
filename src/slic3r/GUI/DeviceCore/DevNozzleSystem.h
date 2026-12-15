@@ -159,6 +159,9 @@ namespace Slic3r
 
        // nozzles on rack
        void  SetSupportNozzleRack(bool supported);
+       void ResetRackState();
+       bool HasAvailableHotend() const;
+       bool HasMappedHotend(int pos_id) const;
        std::shared_ptr<DevNozzleRack>  GetNozzleRack() const { return m_nozzle_rack; }
        DevNozzle                       GetRackNozzle(int idx) const;
        const std::map<int, DevNozzle>& GetRackNozzles() const;

@@ -23,25 +23,26 @@ void DevNozzleRack::Reset()
 {
     m_position = RACK_POS_UNKNOWN;
     m_status = RACK_STATUS_UNKNOWN;
+    m_cali_status = Rack_CALI_UNKNOWN;
     m_rack_type = RACK_TYPE_NONE;
     m_rack_cali_detail_bits = 0;
     m_rack_nozzles.clear();
 }
 
-// Orca: hotend positions on each kind of rack, as Bambu Studio counts them. An unknown rack keeps the
-// H2C's six so older firmware that sends no type still shows its rack.
+// Orca does not have Studio's virtual tray list. Use the capacity of the reported rack.
 int DevNozzleRack::GetRackSlotCount() const
 {
     switch (m_rack_type) {
     case RACK_TYPE_A: return 9;
     case RACK_TYPE_B: return 7;
+    case RACK_TYPE_NONE: return IsDirectConnectedRack() ? 7 : 6;
     default: return 6;
     }
 }
 
 bool DevNozzleRack::IsHotendDockingCalibrated(int addr_id) const
 {
-    if (addr_id < 0) {
+    if (addr_id < 0 || addr_id >= GetRackSlotCount()) {
         return false;
     }
     return DevUtil::get_flag_bits(m_rack_cali_detail_bits, 5 + addr_id, 1) == 1;
@@ -139,14 +140,14 @@ void DevNozzleRack::ParseRackInfo(const nlohmann::json& rack_info)
 
 void DevNozzleRack::ParseRackInfoV1_0(const nlohmann::json& rack_info)
 {
-    DevJsonValParser::ParseVal(rack_info, "stat", m_status, RACK_STATUS_UNKNOWN);
+    DevJsonValParser::ParseVal(rack_info, "stat", m_status);
     if (m_status < RACK_STATUS_UNKNOWN || m_status >= RACK_STATUS_END)
     {
         m_status = RACK_STATUS_UNKNOWN; // Reset to default if out of range
         BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": Invalid rack status: " << m_status << ", reset";
     }
 
-    DevJsonValParser::ParseVal(rack_info, "pos", m_position, RACK_POS_UNKNOWN);
+    DevJsonValParser::ParseVal(rack_info, "pos", m_position);
     if (m_position < RACK_POS_UNKNOWN || m_position >= RACK_POS_END)
     {
         m_position = RACK_POS_UNKNOWN; // Reset to default if out of range
@@ -155,13 +156,14 @@ void DevNozzleRack::ParseRackInfoV1_0(const nlohmann::json& rack_info)
 
     DevJsonValParser::ParseVal(rack_info, "info", m_cali_status);
 
-    // Orca: info2 carries the rack type in bits 1-4 (the H3C reports type A); a rack without it is the H2C's.
-    if (rack_info.contains("info2") && rack_info["info2"].is_number_integer()) {
-        m_rack_cali_detail_bits = rack_info["info2"].get<int>();
-        m_rack_type = (RackType) DevUtil::get_flag_bits(m_rack_cali_detail_bits, 1, 4);
+    // A partial report may contain only the legacy "info" field. Keep the last
+    // explicit type and calibration bits until the connection resets.
+    const auto info2 = rack_info.find("info2");
+    if (info2 != rack_info.end() && info2->is_number_integer() && info2->get<int>() >= 0) {
+        m_rack_cali_detail_bits = info2->get<int>();
+        m_rack_type = static_cast<RackType>(DevUtil::get_flag_bits(m_rack_cali_detail_bits, 1, 4));
+        m_cali_status = static_cast<RackCaliStatus>(DevUtil::get_flag_bits(m_rack_cali_detail_bits, 0, 1));
     }
-    else if (rack_info.contains("info"))
-        m_rack_type = RACK_TYPE_AB;
 }
 
 };

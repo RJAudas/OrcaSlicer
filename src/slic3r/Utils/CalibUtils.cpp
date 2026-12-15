@@ -1,5 +1,6 @@
 #include "CalibUtils.hpp"
 #include "../GUI/I18N.hpp"
+#include "../GUI/GUI.hpp"
 #include "../GUI/GUI_App.hpp"
 #include "../GUI/DeviceCore/DevStorage.h"
 #include "../GUI/DeviceManager.hpp"

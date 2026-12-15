@@ -62,22 +62,25 @@ int DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV0(Slic3r::GUI::Plater* plater
         return -1;
     }
 
-    const auto& result = gcode_result->nozzle_group_result;
-    if (!result) {
-        assert(false && "gcode_result->nozzle_group_result");
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": gcode_result->nozzle_group_result is NULL";
+    const auto command = PrepareAutoNozzleMappingV0(*gcode_result, ams_mapping, flow_cali_opt, pa_value);
+    if (command.empty())
         return -1;
-    }
+    const int rc = m_obj->publish_json(command);
+    if (rc != 0)
+        Clear();
+    return rc;
+}
 
-    if (ams_mapping.empty()) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": the ams mapping is empty";
-        return -1;// the ams mapping is empty
-    }
+json DevNozzleMappingCtrl::PrepareAutoNozzleMappingV0(const GCodeProcessorResult& gcode_result,
+                                                      const std::vector<FilamentInfo>& ams_mapping, int flow_cali_opt, int pa_value)
+{
+    Clear();
+    const auto& result = gcode_result.nozzle_group_result;
+    if (!result || ams_mapping.empty())
+        return {};
 
     json command_jj;
     command_jj["print"]["command"] = "get_auto_nozzle_mapping";
-    m_sequence_id = std::to_string(MachineObject::m_sequence_id++);
-    command_jj["print"]["sequence_id"] = m_sequence_id;
     command_jj["print"]["calibration"] = flow_cali_opt;
     command_jj["print"]["extrude_cali_manual_mode"] = pa_value;
 
@@ -85,8 +88,10 @@ int DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV0(Slic3r::GUI::Plater* plater
     json filament_seq_jj;
     int max_fila_id = 0;
     std::unordered_set<int> filaid_set;
-    for (int idx = 0; idx < gcode_result->filament_change_sequence.size(); idx++) {
-        int fila_id = gcode_result->filament_change_sequence[idx];
+    for (int idx = 0; idx < gcode_result.filament_change_sequence.size(); idx++) {
+        int fila_id = gcode_result.filament_change_sequence[idx];
+        if (fila_id < 0 || fila_id >= 32)
+            return {};
         if (filaid_set.count(fila_id) == 0) {
             filaid_set.insert(fila_id);
             filament_seq_jj[fila_id + 1] = idx;
@@ -104,10 +109,14 @@ int DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV0(Slic3r::GUI::Plater* plater
 
     // ams mapping
     std::vector<int> ams_mapping_vec(33, 0xFFFF);/* AP ask to fill them*/
-    for (auto item :  ams_mapping) {
+    for (const auto& item : ams_mapping) {
+        if (item.id < 0 || item.id >= static_cast<int>(ams_mapping_vec.size()) - 1)
+            return {};
         try {
             int ams_id = stoi(item.ams_id);
             int slot_id = !item.slot_id.empty() ? stoi(item.slot_id) : 0;
+            if (ams_id < 0 || ams_id > 255 || slot_id < 0 || slot_id > 255)
+                return {};
             ams_mapping_vec[item.id + 1] = (ams_id << 8) | slot_id;/*using ams_id << 8 | slot_id*/
         } catch (std::exception& e) {
             assert(false && "invalid ams_id or slot_id");
@@ -185,7 +194,9 @@ int DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV0(Slic3r::GUI::Plater* plater
 
     command_jj["print"]["nozzle_info"] = nozzle_info_jj;
     m_req_version = NozzleMappingVersion::Version_V0;
-    return m_obj->publish_json(command_jj);
+    m_sequence_id = std::to_string(MachineObject::m_sequence_id++);
+    command_jj["print"]["sequence_id"] = m_sequence_id;
+    return command_jj;
 }
 
 int DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV1(Slic3r::GUI::Plater* plater)
@@ -252,7 +263,7 @@ int DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV1(Slic3r::GUI::Plater* plater
 void DevNozzleMappingCtrl::ParseAutoNozzleMapping(const json& print_jj)
 {
     if (print_jj.contains("command") && print_jj["command"].get<std::string>() == "get_auto_nozzle_mapping") {
-        if (print_jj.contains("sequence_id") && print_jj["sequence_id"] == m_sequence_id) {
+        if (!m_sequence_id.empty() && print_jj.contains("sequence_id") && print_jj["sequence_id"] == m_sequence_id) {
             Clear();
             DevJsonValParser::ParseVal(print_jj, "result", m_result);
             DevJsonValParser::ParseVal(print_jj, "reason", m_mqtt_reason);
@@ -261,7 +272,9 @@ void DevNozzleMappingCtrl::ParseAutoNozzleMapping(const json& print_jj)
             DevJsonValParser::ParseVal(print_jj, "type", m_type);
             DevJsonValParser::ParseVal(print_jj, "version", m_ack_version);
 
-            if (print_jj.contains("mapping")) {
+            const auto reply = print_jj.find("mapping");
+            if (reply != print_jj.end() && reply->is_array() &&
+                std::all_of(reply->begin(), reply->end(), [](const json& id) { return id.is_number_integer(); })) {
                 m_nozzle_mapping_json = print_jj["mapping"];
                 const auto& mapping = print_jj["mapping"].get<std::vector<int>>();
                 for (int fila_id = 0; fila_id < mapping.size(); ++fila_id) {
@@ -269,7 +282,8 @@ void DevNozzleMappingCtrl::ParseAutoNozzleMapping(const json& print_jj)
                 }
             }
 
-            m_flush_weight_base = GetFlushWeight(m_obj);
+            if (m_plater)
+                m_flush_weight_base = GetFlushWeight(m_obj);
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": get_auto_nozzle_mapping: " << m_result;
         }
     }
@@ -333,6 +347,14 @@ static std::unordered_set<int> sGetLogicExtruders(const std::vector<MultiNozzleU
 std::vector<int> DevNozzleMappingCtrl::GetMappedNozzlePosVecByFilaId(int fila_id) const
 {
     std::vector<int> physic_nozzle_pos_vec;
+    // A V0 reply is keyed directly by filament. Only the left-only fallback
+    // and V1 logical nozzle lookups require slicing data from the plater.
+    if (m_ack_version == NozzleMappingVersion::Version_V0) {
+        if (auto it = m_nozzle_mapping.find(fila_id); it != m_nozzle_mapping.end()) {
+            const auto target = m_obj->GetNozzleSystem()->GetReplaceNozzleTar();
+            return {target && it->second == *target ? MAIN_EXTRUDER_ID : it->second};
+        }
+    }
     auto nozzle_group_res = DevUtilBackend::GetNozzleGroupResult(m_plater);
     if (!nozzle_group_res) {
         return physic_nozzle_pos_vec;
@@ -340,20 +362,10 @@ std::vector<int> DevNozzleMappingCtrl::GetMappedNozzlePosVecByFilaId(int fila_id
 
     const auto& used_logic_nozzles = nozzle_group_res->get_nozzles_for_filament(fila_id);
     if (m_ack_version == NozzleMappingVersion::Version_V0) {
-        if (auto iter = m_nozzle_mapping.find(fila_id); iter != m_nozzle_mapping.end()) {
-            if (m_obj->GetNozzleSystem()->GetReplaceNozzleTar().has_value() &&
-                iter->second == m_obj->GetNozzleSystem()->GetReplaceNozzleTar().value()) {
-                physic_nozzle_pos_vec.push_back(MAIN_EXTRUDER_ID);
-            } else {
-                physic_nozzle_pos_vec.push_back(iter->second);
-            }
-        } else {
-            const auto& used_logic_extruders = sGetLogicExtruders(used_logic_nozzles);
-            if (used_logic_extruders.size() == 1 && *used_logic_extruders.begin() == LOGIC_L_EXTRUDER_ID) {
-                physic_nozzle_pos_vec.push_back(1);
-                return physic_nozzle_pos_vec; // only left extruder is used
-            }
-        }
+        const auto& used_logic_extruders = sGetLogicExtruders(used_logic_nozzles);
+        if (!m_obj->GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack() &&
+            used_logic_extruders.size() == 1 && *used_logic_extruders.begin() == LOGIC_L_EXTRUDER_ID)
+            physic_nozzle_pos_vec.push_back(1);
     } else if (m_ack_version == NozzleMappingVersion::Version_V1) {
         for (const auto& used_logic_nozzle : used_logic_nozzles) {
             if (auto iter = m_nozzle_mapping.find(used_logic_nozzle.group_id); iter != m_nozzle_mapping.end()) {

@@ -138,6 +138,7 @@ public:
     bool CtrlCanUpdateAll() const;
 
 private:
+    friend class DevNozzleSystemParser;
     void ParseRackInfoV1_0(const nlohmann::json& rack_info);
 
     int CtrlRackUpgrade(const std::string& module_str) const;
