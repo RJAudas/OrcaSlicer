@@ -6271,6 +6271,31 @@ TEST_CASE("Syncing the AMS keeps a slot's user preset for the tray's filament", 
         CHECK(bundle.filament_presets == std::vector<std::string>{"My PLA", "System PETG"});
     }
 
+    SECTION("mixed slots follow the physical slots as the AMS inventory changes") {
+        bundle.set_num_filaments(3u, std::string("#111111"));
+        bundle.filament_presets = {"My PLA", "System PETG", "My PLA"};
+        auto &config = bundle.project_config;
+        config.option<ConfigOptionBools>("filament_is_mixed", true)->values = {0, 0, 1};
+        config.option<ConfigOptionStrings>("filament_mixed_components", true)->values = {"", "", "0,1"};
+        auto &volumes = config.option<ConfigOptionInts>("filament_volume_map")->values;
+        auto &nozzles = config.option<ConfigOptionInts>("filament_nozzle_map")->values;
+        volumes = {nvtHighFlow, nvtStandard, nvtStandard};
+        nozzles = {2, 1, 0};
+        add_tray(0, "GFA00", "PLA", "#FF0000");
+        add_tray(1, "GFG00", "PETG", "#00FF00");
+        add_tray(2, "GFA00", "PLA", "#0000FF");
+        std::map<int, AMSMapInfo> maps;
+        REQUIRE(bundle.sync_ams_list(unknowns, false, maps, true, merge_info) == 4);
+        CHECK(volumes == std::vector<int>{nvtHighFlow, nvtStandard, nvtStandard, nvtStandard});
+        CHECK(nozzles == std::vector<int>{2, 1, 0, 0});
+        CHECK(config.opt_bool("filament_is_mixed", 3u));
+        bundle.filament_ams_list.erase(2);
+        REQUIRE(bundle.sync_ams_list(unknowns, false, maps, true, merge_info) == 3);
+        CHECK(volumes == std::vector<int>{nvtHighFlow, nvtStandard, nvtStandard});
+        CHECK(nozzles == std::vector<int>{2, 1, 0});
+        CHECK(config.opt_bool("filament_is_mixed", 2u));
+    }
+
     // Slots pair with trays through the map, not by position: slot 1 holds the PLA in tray 0.
     // Tray 2 is an unmapped backup spool of the same PLA and colour, so it is not appended.
     SECTION("mapping project slots to trays") {
