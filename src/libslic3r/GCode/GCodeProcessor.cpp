@@ -1696,10 +1696,20 @@ void GCodeProcessor::run_post_process()
         }
         if (m_machine_end_gcode_start_line_id != (unsigned int) (-1) && (unsigned int) (cur_line_id) > m_machine_end_gcode_start_line_id)
             return;
-        if (!m_filament_blocks.empty())
-            m_filament_blocks.back().upper_gcode_id = cur_line_id;
         if (nozzle_id == -1 && layered_ngr)
             nozzle_id = layered_ngr->get_nozzle_id(filament_id, current_layer_id);
+        if (!m_filament_blocks.empty()) {
+            auto& previous = m_filament_blocks.back();
+            previous.upper_gcode_id = cur_line_id;
+            // On the tower the outgoing hotend is free after ramming, before the
+            // filament-change macro selects the next tool. Ignore older swaps.
+            if (m_handle_hotend_as_extruder && !m_extruder_blocks.empty()) {
+                const auto& pickup = m_extruder_blocks.back();
+                if (pickup.start_id > previous.lower_gcode_id && pickup.start_id < previous.upper_gcode_id &&
+                    pickup.start_filament == filament_id && pickup.start_nozzle_id == nozzle_id && previous.nozzle_id != nozzle_id)
+                    previous.upper_gcode_id = pickup.start_id;
+            }
+        }
         int extruder_id = 0;
         if (layered_ngr) {
             // Orca: nil-guard the optional nozzle lookup.
@@ -2050,7 +2060,7 @@ void GCodeProcessor::run_second_pass_injection()
     TimeProcessor::InsertedLinesMap inserted_operation_lines;
 
     // The first selection loads the initial filament. Repeated selections do not change it.
-    if (m_handle_hotend_as_extruder) {
+    if (m_handle_hotend_as_extruder && !m_disable_m73) {
         size_t remaining = 0;
         for (size_t i = m_filament_blocks.size(); i > 1; --i) {
             const auto &next = m_filament_blocks[i - 1];
@@ -2290,7 +2300,7 @@ void GCodeProcessor::PreCoolingInjector::process_pre_cooling_and_heating(TimePro
             bool is_end = std::next(iter) == extruder_free_blcoks.end();
             bool apply_pre_cooling = !handle_hotend_as_extruder || iter->last_filament_id >= 0;
             bool apply_pre_heating = !is_end;
-            // Studio's PVA presets disable rack preheating.
+            // Keep heat-sensitive PVA out of the advance heating cycle while parked.
             if (handle_hotend_as_extruder && static_cast<size_t>(iter->next_filament_id) < filament_types.size() &&
                 filament_types[iter->next_filament_id] == "PVA")
                 apply_pre_heating = false;
@@ -2596,16 +2606,19 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
     add_M104_lines(heating_gcode_id, extruder_id, target_temp, block.next_filament_id, true, block.next_filament_id, block.next_nozzle_id, TimeProcessor::InsertLineType::PreHeating, "Multi extruder pre heating");
 }
 
-// Group by filament for independently parked hotends, by extruder for ordinary filament changes.
+// Group by physical hotend on a rack, by extruder for ordinary filament changes.
 // Only a non-contact tower wipe on pickup calls for a reduced preheat target.
 void GCodeProcessor::PreCoolingInjector::build_by_filament_blocks(const std::vector<ExtruderPreHeating::FilamentUsageBlock>& filament_usage_blocks_)
 {
     m_extruder_free_blocks.clear();
 
-    // Filament selections represent independent hotends on a rack printer.
+    // Two filaments can feed the same hotend. Consecutive uses of it have no
+    // idle interval, so the change macro alone controls its printing temperature.
     std::map<int, std::vector<ExtruderPreHeating::FilamentUsageBlock>> usage_by_idle_chain;
-    for (auto& block : filament_usage_blocks_) {
-        const int idle_chain = handle_hotend_as_extruder ? block.filament_id : block.extruder_id;
+    for (const auto& block : filament_usage_blocks_) {
+        const int idle_chain = handle_hotend_as_extruder ? block.nozzle_id : block.extruder_id;
+        if (handle_hotend_as_extruder && idle_chain < 0)
+            continue;
         usage_by_idle_chain[idle_chain].emplace_back(block);
     }
     ExtruderPreHeating::FilamentUsageBlock start_filament_block(-1, -1, -1, 0, machine_start_gcode_end_id);
@@ -3587,6 +3600,8 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
     const ConfigOptionBool* enable_pre_heating = config.option<ConfigOptionBool>("enable_pre_heating");
     if (enable_pre_heating != nullptr)
         m_enable_pre_heating = enable_pre_heating->value;
+    if (const auto* disable_m73 = config.option<ConfigOptionBool>("disable_m73"))
+        m_disable_m73 = disable_m73->value;
 
     const ConfigOptionBool* handle_hotend_as_extruder = config.option<ConfigOptionBool>("handle_hotend_as_extruder");
     if (handle_hotend_as_extruder != nullptr)
@@ -4038,6 +4053,7 @@ void GCodeProcessor::reset()
     m_filament_types.clear();
     m_nozzle_diameter.clear();
     m_hotend_cooling_rate = m_hotend_heating_rate = { 2.f };
+    m_disable_m73 = false;
     m_hotend_cooling_rate_on_rack.clear();
     m_min_temperature_when_ec.clear();
     m_filament_pre_cooling_temp = { 0 };

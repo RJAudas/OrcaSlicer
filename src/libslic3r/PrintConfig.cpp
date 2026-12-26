@@ -10338,7 +10338,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("min_temperature_when_ec", coFloats);
     def->label = L("Minimum parked hotend temperature");
-    def->tooltip = L("Lowest temperature to use when cooling a parked hotend loaded with this filament.");
+    def->tooltip = L("Lowest temperature to use when cooling a parked hotend loaded with this filament. Leave empty for no minimum.");
     def->sidetext = L(u8"\u2103");
     def->mode = comDevelop;
     def->nullable = true;

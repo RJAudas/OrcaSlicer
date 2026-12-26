@@ -17,6 +17,7 @@
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/Machine.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -410,12 +411,14 @@ TEST_CASE("Rack hotend heating and cooling stay outside filament changes", "[GCo
         {false, false, false, false, true}, {true, false, false, false, true}, {true, true, false, false, true},
         {true, false, true, false, true}, {true, false, false, true, true}, {true, false, false, false, false}
     }));
-    CAPTURE(rack_hotends, pva, use_default_rate, tower, enabled);
+    const bool disable_m73 = rack_hotends && tower && GENERATE(false, true);
+    CAPTURE(rack_hotends, pva, use_default_rate, tower, enabled, disable_m73);
     std::string change = "M620 S[next_filament_id]A\nT[next_filament_id]\nM621 S[next_filament_id]A\n";
     if (tower)
         change += "; CP_TOOLCHANGE_WIPE CT0 FL0\n";
     DynamicPrintConfig config = Test::multifilament_config(2, {
         { "enable_pre_heating", enabled },
+        { "disable_m73", disable_m73 },
         { "extruder_max_nozzle_count", "2" },
         { "hotend_cooling_rate", "0.8" },
         { "hotend_cooling_rate_on_rack", use_default_rate ? "nil" : "0.8" },
@@ -505,8 +508,8 @@ TEST_CASE("Rack hotend heating and cooling stay outside filament changes", "[GCo
         CHECK(cooled.empty());
         CHECK(extruders_preheated.empty());
     } else if (rack_hotends) {
-        REQUIRE(countdown.size() == changes);
-        for (size_t i = 0; i < changes; ++i)
+        REQUIRE(countdown.size() == (disable_m73 ? 0 : changes));
+        for (size_t i = 0; i < countdown.size(); ++i)
             CHECK(countdown[i] == int(changes - i - 1));
         // The hotend left in the rack after the final swap has no further pickup.
         const char parked = last_pickup == '0' ? '1' : '0';
@@ -522,6 +525,95 @@ TEST_CASE("Rack hotend heating and cooling stay outside filament changes", "[GCo
         const std::set<char> extruders{'0', '1'};
         CHECK(extruders_preheated == extruders);
     }
+}
+
+TEST_CASE("A shared rack hotend is only cooled and reheated while parked", "[GCodeProcessor][MultiNozzle]")
+{
+    const bool tower = GENERATE(false, true);
+    CAPTURE(tower);
+    DynamicPrintConfig config = Test::multifilament_config(3, {
+        { "enable_prime_tower", tower },
+        { "wipe_tower_x", 50 }, { "wipe_tower_y", 50 },
+        { "enable_pre_heating", true },
+        { "extruder_max_nozzle_count", "2" },
+        { "extruder_nozzle_count", "2" },
+        { "extruder_nozzle_slot", "0,1" },
+        { "extruder_nozzle_diameter", "0.4,0.4" },
+        { "extruder_nozzle_volume_type", "Standard,Standard" },
+        { "filament_map_mode", "Nozzle Manual" },
+        { "filament_map", "1,1,1" },
+        { "filament_volume_map", "0,0,0" },
+        { "filament_nozzle_map", "0,1,0" },
+        { "filament_idle_travel_cooling_enabled", "0,0,0" },
+        { "hotend_cooling_rate_on_rack", "0.8" },
+        { "hotend_heating_rate", "7.5" },
+        { "nozzle_temperature", "220,220,220" },
+        { "nozzle_temperature_initial_layer", "220,220,220" },
+        { "filament_preheat_temperature_delta", "10,10,10" },
+        { "machine_start_gcode", "T[initial_no_support_extruder]\n" },
+        { "change_filament_gcode", "M620 S[next_filament_id]A\nT[next_filament_id]\nM621 S[next_filament_id]A\n" },
+    });
+    config.set_key_value("handle_hotend_as_extruder", new ConfigOptionBool(true));
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(true));
+    Model model;
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides{
+        {{ "extruder", 1 }}, {{ "extruder", 2 }}, {{ "extruder", 3 }}};
+    Test::init_print({Test::cube(12), Test::cube(12), Test::cube(12)}, print, model, config, &overrides);
+    std::istringstream gcode(Test::gcode(print));
+    const auto group = print.get_layered_nozzle_group_result();
+    REQUIRE(group);
+    REQUIRE(group->are_filaments_same_nozzle(0, 2));
+    REQUIRE_FALSE(group->are_filaments_same_nozzle(0, 1));
+    int active = -1;
+    int cooling = -1;
+    bool preheating = false;
+    int same_hotend = 0, warmups = 0, cooldowns = 0, nozzle_changes = 0, reduced = 0;
+    for (std::string line; std::getline(gcode, line);) {
+        if (line.rfind("; NOZZLE_CHANGE_END ", 0) == 0)
+            ++nozzle_changes;
+        // Only parked preheats are wrapped in M632/M633. The tower also
+        // reheats the active hotend to its full printing temperature after pickup.
+        if (line.rfind("M632 S", 0) == 0)
+            preheating = true;
+        else if (line == "M633")
+            preheating = false;
+        else if (line.rfind("M104 I", 0) == 0) {
+            const int filament = std::stoi(line.substr(6));
+            REQUIRE(active >= 0);
+            if (line.find(" N0 W") != std::string::npos) {
+                const int target = std::stoi(line.substr(9));
+                if (!preheating) {
+                    REQUIRE(filament == active);
+                    REQUIRE(target == 220);
+                    continue;
+                }
+                REQUIRE_FALSE(group->are_filaments_same_nozzle(active, filament));
+                ++warmups;
+                if (target == 210)
+                    ++reduced;
+                else
+                    REQUIRE(target == 220);
+            } else if (line.find(" N0 C") != std::string::npos) {
+                REQUIRE(filament == active);
+                cooling = filament;
+                ++cooldowns;
+            }
+        } else if (line.size() > 1 && line[0] == 'T' && line[1] >= '0' && line[1] <= '2') {
+            const int next = line[1] - '0';
+            if (active >= 0 && active != next && group->are_filaments_same_nozzle(active, next)) {
+                REQUIRE(cooling == -1);
+                ++same_hotend;
+            }
+            active = next;
+            cooling = -1;
+        }
+    }
+    CHECK(same_hotend > 0);
+    CHECK(warmups > 0);
+    CHECK(cooldowns > 0);
+    CHECK((nozzle_changes > 0) == tower);
+    CHECK((reduced > 0) == tower);
 }
 
 TEST_CASE("Reloaded moves name their lines in G-code a script rewrote in place", "[GCodeProcessor]")
